@@ -22,7 +22,36 @@
  * - Every query is scoped to the authenticated userId (account isolation).
  */
 
-import { AuthAPI, AuthError, type Repository } from "./auth";
+import { apiFetch } from "./api";
+import { AuthAPI, AuthError, getToken, type Repository } from "./auth";
+
+async function authedFetch(path: string, init?: RequestInit) {
+  const token = getToken();
+  return apiFetch(path, {
+    ...init,
+    headers: { ...(init?.headers || {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+  });
+}
+
+function normalizeDueDate(dueDate: string | null | undefined): string | null {
+  if (!dueDate) return null;
+  return /^\d{4}-\d{2}-\d{2}$/.test(dueDate) ? `${dueDate}T00:00:00Z` : dueDate;
+}
+
+function mapTask(t: any): Task {
+  return {
+    id: t.id,
+    userId: t.userId ?? t.user_id,
+    repositoryId: t.repositoryId ?? t.repository_id ?? null,
+    title: t.title,
+    description: t.description ?? null,
+    priority: (t.priority ?? "medium") as TaskPriority,
+    status: (t.status ?? "todo") as TaskStatus,
+    dueDate: t.dueDate ?? t.due_date ?? null,
+    createdAt: t.createdAt ?? t.created_at ?? new Date().toISOString(),
+    updatedAt: t.updatedAt ?? t.updated_at ?? new Date().toISOString(),
+  };
+}
 
 /* ------------------------------ Types ------------------------------ */
 
@@ -163,10 +192,6 @@ async function selectedRepos(userId: string): Promise<Repository[]> {
   return all.filter((r) => r.selected);
 }
 
-function tasksFor(db: DashDB, userId: string, repoId?: string): Task[] {
-  return db.tasks.filter((t) => t.userId === userId && (repoId === undefined || t.repositoryId === repoId));
-}
-
 const LANG_COLORS: Record<string, string> = {
   Python: "#22D3EE",
   TypeScript: "#3B82F6",
@@ -217,20 +242,13 @@ export function detectTech(repos: Repository[]): TechStat[] {
 export const DashboardAPI = {
   /** GET /api/dashboard/overview */
   async overview(userId: string): Promise<Overview> {
-    await delay(400);
-    const repos = await selectedRepos(userId);
-    const db = loadDash();
-    const tasks = tasksFor(db, userId);
-    const activeProjects = repos.filter((r) => {
-      const t = tasksFor(db, userId, r.id);
-      return t.some((x) => x.status === "in-progress") || t.length > 0;
-    }).length;
+    const res = await authedFetch(`/dashboard/overview?user_id=${encodeURIComponent(userId)}`);
     return {
-      totalRepositories: repos.length,
-      activeProjects,
-      pendingTasks: tasks.filter((t) => t.status !== "completed").length,
-      completedTasks: tasks.filter((t) => t.status === "completed").length,
-      totalTasks: tasks.length,
+      totalRepositories: res.total_repositories ?? res.totalRepositories ?? 0,
+      activeProjects: res.active_projects ?? res.activeProjects ?? 0,
+      pendingTasks: res.pending_tasks ?? res.pendingTasks ?? 0,
+      completedTasks: res.completed_tasks ?? res.completedTasks ?? 0,
+      totalTasks: res.total_tasks ?? res.totalTasks ?? 0,
     };
   },
 
@@ -241,11 +259,10 @@ export const DashboardAPI = {
 
   /** GET /api/dashboard/project-progress — computed from tracked tasks only. */
   async projectProgress(userId: string): Promise<ProjectProgress[]> {
-    await delay(500);
-    const repos = await selectedRepos(userId);
+    const [repos, allTasks] = await Promise.all([selectedRepos(userId), this.tasks(userId)]);
     const db = loadDash();
     return repos.map((r) => {
-      const tasks = tasksFor(db, userId, r.id);
+      const tasks = allTasks.filter((t) => t.repositoryId === r.id);
       const completed = tasks.filter((t) => t.status === "completed").length;
       const pending = tasks.length - completed;
       const progress = tasks.length === 0 ? null : Math.round((completed / tasks.length) * 100);
@@ -263,54 +280,53 @@ export const DashboardAPI = {
         completedTasks: completed,
         pendingTasks: pending,
         totalTasks: tasks.length,
-        lastActivity: acts[0]?.createdAt ?? r.lastUpdated,
+        lastActivity: tasks[0]?.updatedAt ?? acts[0]?.createdAt ?? r.lastUpdated,
       };
     });
   },
 
-  /** GET /api/dashboard/tasks */
+  /** GET /api/tasks */
   async tasks(userId: string): Promise<Task[]> {
-    await delay(350);
-    const db = loadDash();
-    return tasksFor(db, userId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const res = await authedFetch(`/tasks?user_id=${encodeURIComponent(userId)}`);
+    return (Array.isArray(res) ? res : []).map(mapTask);
   },
 
-  /** POST /api/dashboard/tasks */
+  /** POST /api/tasks */
   async createTask(userId: string, input: { title: string; repositoryId: string | null; priority: TaskPriority; dueDate: string | null; description?: string | null }): Promise<Task> {
-    await delay(450);
     const title = input.title.trim();
     if (title.length < 3) throw new AuthError("TASK_INVALID", "Task title must be at least 3 characters.");
+    const res = await authedFetch(`/tasks?user_id=${encodeURIComponent(userId)}`, {
+      method: "POST",
+      body: JSON.stringify({
+        title,
+        description: input.description ?? null,
+        repositoryId: input.repositoryId,
+        priority: input.priority,
+        dueDate: normalizeDueDate(input.dueDate),
+      }),
+    });
+    const task = mapTask(res);
     const db = loadDash();
-    const now = new Date().toISOString();
-    const task: Task = {
-      id: uid(),
-      userId,
-      repositoryId: input.repositoryId,
-      title,
-      description: input.description ?? null,
-      priority: input.priority,
-      status: "todo",
-      dueDate: input.dueDate,
-      createdAt: now,
-      updatedAt: now,
-    };
-    db.tasks.unshift(task);
     logActivity(db, { userId, type: "task-created", source: "gitloop", description: `Created task “${title}”`, repositoryId: input.repositoryId });
     saveDash(db);
     return task;
   },
 
-  /** PATCH /api/dashboard/tasks/:id */
+  /** PATCH /api/tasks/:id */
   async updateTask(userId: string, taskId: string, patch: Partial<Pick<Task, "title" | "priority" | "status" | "dueDate" | "repositoryId">>): Promise<Task> {
-    await delay(350);
+    const body: Record<string, unknown> = { ...patch };
+    if ("dueDate" in patch) {
+      body.dueDate = normalizeDueDate(patch.dueDate);
+    }
+    const res = await authedFetch(`/tasks/${encodeURIComponent(taskId)}?user_id=${encodeURIComponent(userId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+    const task = mapTask(res);
     const db = loadDash();
-    const task = db.tasks.find((t) => t.id === taskId && t.userId === userId);
-    if (!task) throw new AuthError("TASK_NOT_FOUND", "Task not found.");
-    const wasCompleted = task.status === "completed";
-    Object.assign(task, patch, { updatedAt: new Date().toISOString() });
-    if (patch.status === "completed" && !wasCompleted) {
+    if (patch.status === "completed") {
       logActivity(db, { userId, type: "task-completed", source: "gitloop", description: `Completed task “${task.title}”`, repositoryId: task.repositoryId });
-    } else if (patch.status && patch.status !== "completed") {
+    } else if (patch.status) {
       logActivity(db, { userId, type: "task-updated", source: "gitloop", description: `Moved “${task.title}” to ${patch.status === "todo" ? "To Do" : "In Progress"}`, repositoryId: task.repositoryId });
     } else {
       logActivity(db, { userId, type: "task-updated", source: "gitloop", description: `Updated task “${task.title}”`, repositoryId: task.repositoryId });
@@ -319,26 +335,25 @@ export const DashboardAPI = {
     return task;
   },
 
-  /** DELETE /api/dashboard/tasks/:id */
+  /** DELETE /api/tasks/:id */
   async deleteTask(userId: string, taskId: string): Promise<void> {
-    await delay(300);
+    await authedFetch(`/tasks/${encodeURIComponent(taskId)}?user_id=${encodeURIComponent(userId)}`, {
+      method: "DELETE",
+    });
     const db = loadDash();
-    const task = db.tasks.find((t) => t.id === taskId && t.userId === userId);
-    db.tasks = db.tasks.filter((t) => !(t.id === taskId && t.userId === userId));
-    if (task) logActivity(db, { userId, type: "task-updated", source: "gitloop", description: `Deleted task “${task.title}”`, repositoryId: task.repositoryId });
+    logActivity(db, { userId, type: "task-updated", source: "gitloop", description: `Deleted a task`, repositoryId: null });
     saveDash(db);
   },
 
   /** GET /api/dashboard/recommendations — evidence-based only. */
   async recommendations(userId: string): Promise<Recommendation[]> {
-    await delay(600);
-    const repos = await selectedRepos(userId);
+    const [repos, allTasks] = await Promise.all([selectedRepos(userId), this.tasks(userId)]);
     const db = loadDash();
     const dismissed = new Set(db.dismissedRecs[userId] ?? []);
     const recs: Recommendation[] = [];
 
     for (const r of repos) {
-      const tasks = tasksFor(db, userId, r.id);
+      const tasks = allTasks.filter((t) => t.repositoryId === r.id);
       const pendingHigh = tasks.filter((t) => t.priority === "high" && t.status !== "completed");
       const pending = tasks.filter((t) => t.status !== "completed");
 
@@ -481,27 +496,30 @@ export const DashboardAPI = {
   },
 
   /**
-   * POST /api/ai/chat — grounded answer generation.
-   * Uses ONLY: repo metadata (name/description/language/visibility/updated)
-   * + tracked tasks + tech stack. Never claims file-level inspection.
+   * POST /api/ai/chat — sends the question to the FastAPI AI backend (Gemini/OpenAI).
    */
   async chat(userId: string, input: { conversationId: string; repositoryId: string | null; question: string }): Promise<Message> {
-    await delay(1100 + Math.random() * 700);
     const db = loadDash();
     const conv = db.conversations.find((c) => c.id === input.conversationId && c.userId === userId);
     if (!conv) throw new AuthError("CONVERSATION_NOT_FOUND", "Conversation not found.");
 
     const repos = await selectedRepos(userId);
     const repo = input.repositoryId ? repos.find((r) => r.id === input.repositoryId) ?? null : null;
-    const q = input.question.toLowerCase();
 
     // Persist user message.
     const userMsg: Message = { id: uid(), conversationId: conv.id, role: "user", content: input.question, createdAt: new Date().toISOString() };
     db.messages.push(userMsg);
 
-    const answer = buildAnswer(q, repo, repos, tasksFor(db, userId, repo?.id), detectTech(repos));
+    const res = await authedFetch("/ai/chat", {
+      method: "POST",
+      body: JSON.stringify({
+        message: input.question,
+        repository_id: input.repositoryId,
+        conversation_id: conv.id,
+      }),
+    });
 
-    const aiMsg: Message = { id: uid(), conversationId: conv.id, role: "ai", content: answer, createdAt: new Date().toISOString() };
+    const aiMsg: Message = { id: uid(), conversationId: conv.id, role: "ai", content: res.reply, createdAt: new Date().toISOString() };
     db.messages.push(aiMsg);
     conv.updatedAt = new Date().toISOString();
     if (conv.title === "New conversation") conv.title = input.question.slice(0, 42) || "New conversation";
@@ -510,74 +528,5 @@ export const DashboardAPI = {
     return aiMsg;
   },
 };
-
-/* ------------------------------ AI answer builder (grounded) ------------------------------ */
-
-function buildAnswer(
-  q: string,
-  repo: Repository | null,
-  allRepos: Repository[],
-  repoTasks: Task[],
-  tech: TechStat[]
-): string {
-  const scope = repo ? `**${repo.fullName}**` : "your selected repositories";
-  const pending = repoTasks.filter((t) => t.status !== "completed");
-  const done = repoTasks.filter((t) => t.status === "completed");
-
-  if (!repo && allRepos.length === 0) {
-    return "You haven't selected any repositories yet. Select repositories first, then I can answer questions grounded in your actual project data.";
-  }
-
-  if (/architecture|how.*work|explain.*project|what does.*do/.test(q)) {
-    if (!repo) {
-      const names = allRepos.map((r) => r.name).join(", ");
-      return `You have ${allRepos.length} selected repositories: ${names}. Pick one from the repository selector and I'll explain its architecture based on its metadata and your tracked tasks.`;
-    }
-    const stack = tech.length > 0 ? `Your stack across selected repos includes ${tech.slice(0, 4).map((t) => t.name).join(", ")}.` : "";
-    return `Here's what I know about **${repo.fullName}** from its GitHub metadata:\n\n• **Purpose:** ${repo.description ?? "No description is available on GitHub yet."}\n• **Primary language:** ${repo.language ?? "Not specified"}\n• **Visibility:** ${repo.visibility}\n• **Last updated:** ${new Date(repo.lastUpdated).toLocaleDateString()}\n${stack ? `• **Stack signal:** ${stack}\n` : ""}\n• **Tracked tasks:** ${repoTasks.length} (${done.length} completed, ${pending.length} pending)\n\nNote: this summary is based on repository metadata and your tracked tasks — I haven't inspected individual source files. For a deeper analysis, add tasks as you work and I'll keep the picture current.`;
-  }
-
-  if (/next|work on|should i|recommend/.test(q)) {
-    if (pending.length === 0) {
-      return repoTasks.length === 0
-        ? `No tasks are tracked for ${scope} yet, so I can't prioritize from evidence. Add your first task (or pick a repository with tracked work) and I'll recommend a concrete next step.`
-        : `Everything tracked for ${scope} is completed — nice work! Add a new task when you're ready and I'll help prioritize it.`;
-    }
-    const top = [...pending].sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority))[0];
-    return `Based on your tracked tasks for ${scope}, your best next step is:\n\n**${top.title}** (priority: ${top.priority}, status: ${top.status === "todo" ? "To Do" : "In Progress"})\n\nYou have ${pending.length} pending task${pending.length > 1 ? "s" : ""} total. Want me to turn this into a focused plan, or break it into smaller steps?`;
-  }
-
-  if (/unfinished|todo|pending|task/.test(q)) {
-    if (repoTasks.length === 0) {
-      return `No tasks are tracked for ${scope}. I only report tasks you've added to GitLoop — I don't guess at TODOs in code. Add tasks as you discover them and I'll keep this list accurate.`;
-    }
-    const list = pending.slice(0, 6).map((t) => `• ${t.title} (${t.priority} priority${t.dueDate ? `, due ${new Date(t.dueDate).toLocaleDateString()}` : ""})`).join("\n");
-    return `Here are your unfinished tasks for ${scope} (${pending.length} pending, ${done.length} completed):\n\n${list || "All tracked tasks are completed."}\n\nOpen the Task Manager to edit, prioritize, or complete them.`;
-  }
-
-  if (/dependenc|stack|technolog|librar|framework/.test(q)) {
-    if (tech.length === 0) return `I don't have enough evidence to describe a tech stack for ${scope}. Select repositories with language metadata and I'll summarize what's detected.`;
-    const lines = tech.slice(0, 6).map((t) => `• ${t.name} — used in ${t.repoCount} repositor${t.repoCount > 1 ? "ies" : "y"} (${t.percentage}%)`).join("\n");
-    return `Here's the technology signal across your selected repositories (from GitHub language metadata and descriptions):\n\n${lines}\n\nThis reflects detected languages and mentioned frameworks — not a full dependency audit. Open the Dependency Analyzer for per-repository details.`;
-  }
-
-  if (/summar|recent|activity|progress/.test(q)) {
-    if (!repo) {
-      return `Across your ${allRepos.length} selected repositories, here's the current picture:\n\n• Repositories: ${allRepos.length}\n• Selected: ${allRepos.map((r) => r.name).join(", ") || "none"}\n\nSelect a specific repository for a detailed summary with task progress.`;
-    }
-    const pct = repoTasks.length === 0 ? null : Math.round((done.length / repoTasks.length) * 100);
-    return `Summary for **${repo.fullName}**:\n\n• Progress: ${pct === null ? "Not enough data yet (no tracked tasks)" : `${pct}% (${done.length}/${repoTasks.length} tasks completed)`}\n• Pending tasks: ${pending.length}\n• Last GitHub update: ${new Date(repo.lastUpdated).toLocaleDateString()}\n• Language: ${repo.language ?? "Not specified"}\n\nAdd or complete tasks to keep this summary meaningful.`;
-  }
-
-  // Fallback: grounded overview + offer options.
-  if (!repo) {
-    return `I can help with your ${allRepos.length} selected repositories. Try asking:\n\n• "Explain my project architecture" (after selecting a repo)\n• "What should I work on next?"\n• "Find unfinished tasks in this project"\n• "Explain the main dependencies"\n\nSelect a repository above for repository-specific answers.`;
-  }
-  return `Based on what GitLoop knows about **${repo.fullName}**:\n\n${repo.description ?? "No description available."}\n\n• Language: ${repo.language ?? "Not specified"} · ${repo.visibility} · updated ${new Date(repo.lastUpdated).toLocaleDateString()}\n• Tasks: ${repoTasks.length} tracked (${done.length} done, ${pending.length} pending)\n\nTry asking about its architecture, next steps, unfinished tasks, or dependencies for a deeper answer.`;
-}
-
-function priorityRank(p: TaskPriority): number {
-  return p === "high" ? 0 : p === "medium" ? 1 : 2;
-}
 
 export { langColor as _langColor };

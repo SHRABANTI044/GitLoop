@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     openai_base_url: str = "https://api.openai.com/v1"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.5-flash-lite"
     ai_request_timeout_seconds: int = 90
 
     allowed_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]

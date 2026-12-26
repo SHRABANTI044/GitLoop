@@ -10,7 +10,7 @@ import { AuthAPI, AuthError, EMAIL_RE } from "../lib/auth";
 export default function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { login } = useAuth();
+  const { login, refreshConnection } = useAuth();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
